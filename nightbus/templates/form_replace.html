@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}交班单更正 · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>交班单更正（按原单号整份替换）</h1>
+
+{% if not original %}
+<div class="card">
+  <form method="get" class="filters">
+    <label>原单号
+      <input type="text" name="form_no" required placeholder="输入要更正的交班单单号">
+    </label>
+    <button class="button" type="submit">调出原单</button>
+  </form>
+  <p class="muted">更正会按原单号整份替换；失败（如区间重叠、CSV 越界）时原单保留不变。</p>
+</div>
+{% else %}
+<div class="card">
+  <h2>原单 {{ original.form_no }}</h2>
+  <dl class="facts">
+    <dt>站点</dt><dd>{{ original.stop }}</dd>
+    <dt>接驳线路</dt><dd>{{ original.conn_route }}</dd>
+    <dt>原区间</dt><dd class="mono">{{ original.range_start | clock }} – {{ original.range_end | clock }}</dd>
+    <dt>原实发条数</dt><dd>{{ departures | length }}</dd>
+  </dl>
+</div>
+
+<div class="card">
+  <h2>整份替换</h2>
+  <p class="muted">
+    站点与接驳线路不可更改；区间和实发 CSV 整体替换。改单期间仍可在
+    <a href="{{ url_for('main.arrivals') }}">实到登记</a> 补录，查询始终用已保存的实到与原交班单；
+    更正成功后，其间保存的实到会自动计入复盘。
+  </p>
+  <form method="post" action="{{ url_for('main.form_replace') }}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-grid">
+      <label>原单号（不可改）
+        <input type="text" name="form_no" value="{{ original.form_no }}" readonly>
+      </label>
+      <label>站点（不可改）
+        <input type="text" name="stop" value="{{ original.stop }}" readonly>
+      </label>
+      <label>接驳线路（不可改）
+        <input type="text" name="conn_route" value="{{ original.conn_route }}" readonly>
+      </label>
+      <label>新区间首分钟
+        <input type="text" name="range_start" value="{{ original.range_start }}" required>
+      </label>
+      <label>新区间末分钟
+        <input type="text" name="range_end" value="{{ original.range_end }}" required>
+      </label>
+      <label>新实发 CSV（整份替换）
+        <input type="file" name="departures" accept=".csv,text/csv" required>
+      </label>
+      <label class="wide">备注
+        <input type="text" name="note" placeholder="可选">
+      </label>
+    </div>
+    <div class="actions">
+      <button class="button" type="submit">提交更正</button>
+      <a class="button secondary" href="{{ url_for('main.form_detail', form_id=original.id) }}">取消</a>
+    </div>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

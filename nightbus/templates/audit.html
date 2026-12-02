@@ -1,15 +1,17 @@
 {% extends "base.html" %}
+{% block title %}操作日志 · {{ app_name }}{% endblock %}
 {% block content %}
-<h1>变更日志</h1>
-<section class="card">
+<h1>操作日志</h1>
+<div class="card">
   <table>
-    <thead><tr><th>时间</th><th>类型</th><th>详情</th></tr></thead>
+    <thead><tr><th>时间</th><th>类型</th><th>明细</th></tr></thead>
     <tbody>
-    {% for entry in entries %}
-      <tr><td>{{ entry.created_at }}</td><td>{{ entry.kind }}</td><td class="mono">{{ entry.detail }}</td></tr>
+    {% for e in entries %}
+      <tr><td class="mono">{{ e.created_at }}</td><td>{{ e.kind }}</td><td class="mono wide">{{ e.detail }}</td></tr>
+    {% else %}
+      <tr><td colspan="3" class="muted">暂无日志。</td></tr>
     {% endfor %}
     </tbody>
   </table>
-  {% if not entries %}<p class="muted">暂无记录。</p>{% endif %}
-</section>
+</div>
 {% endblock %}

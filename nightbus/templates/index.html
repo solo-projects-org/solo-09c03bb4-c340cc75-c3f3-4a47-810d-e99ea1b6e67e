@@ -1,61 +1,71 @@
 {% extends "base.html" %}
+{% block title %}总览 · {{ app_name }}{% endblock %}
 {% block content %}
-<h1>服务日总览</h1>
+<h1>夜班接驳复盘总览</h1>
 
-{% if not service_day %}
-  <section class="card highlight">
-    <h2>尚未导入服务日</h2>
-    <p>首次使用请导入一个服务日的站点到发时刻（<code>stop_times.csv</code>）与接驳约定（<code>connections.csv</code>）。</p>
-    <p>
-      <a class="button" href="{{ url_for('main.initial_import') }}">前往首次导入</a>
-      <form class="inline" method="post" action="{{ url_for('main.import_sample') }}">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button class="button secondary" type="submit">一键载入内置样例</button>
-      </form>
-    </p>
-  </section>
-{% else %}
-  <section class="grid">
-    <div class="stat"><span>服务日</span><strong>{{ service_day.service_date }}</strong></div>
-    <div class="stat"><span>已发布版本</span><strong>v{{ version }}</strong></div>
-    <div class="stat"><span>站点时刻行</span><strong>{{ stop_time_count }}</strong></div>
-    <div class="stat"><span>接驳约定</span><strong>{{ connection_count }}</strong></div>
-    <div class="stat"><span>可查询接驳班次</span><strong>{{ option_count }}</strong></div>
-    <div class="stat"><span>已生效批次</span><strong>{{ published_count }}</strong></div>
-  </section>
+<div class="grid">
+  <div class="stat"><span>接驳约定</span><strong>{{ totals.agreements }}</strong></div>
+  <div class="stat"><span>实到登记</span><strong>{{ totals.arrivals }}</strong></div>
+  <div class="stat"><span>交班单</span><strong>{{ totals.forms }}</strong></div>
+  <div class="stat"><span>实发记录</span><strong>{{ totals.departures }}</strong></div>
+</div>
 
-  <section class="card">
-    <div class="card-head">
-      <h2>线路</h2>
-      <a class="button" href="{{ url_for('main.upload') }}">上传换表</a>
-    </div>
-    <table>
-      <thead><tr><th>线路</th><th>名称</th><th>时刻行</th></tr></thead>
-      <tbody>
-      {% for route in routes %}
-        <tr>
-          <td><a href="{{ url_for('main.connections', route=route.code) }}">{{ route.code }}</a></td>
-          <td>{{ route.name or '—' }}</td>
-          <td>{{ route.row_count }}</td>
-        </tr>
-      {% endfor %}
-      </tbody>
-    </table>
-  </section>
-
-  <section class="card">
-    <h2>最近批次</h2>
-    {% include "_batch_table.html" %}
-  </section>
+{% if not totals.agreements %}
+<div class="card highlight">
+  <h2>开始使用</h2>
+  <p class="muted">还没有接驳约定。请先导入约定 CSV，或一键载入内置样例。</p>
+  <div class="actions">
+    <a class="button" href="{{ url_for('main.agreements_import') }}">前往约定导入</a>
+    <form method="post" action="{{ url_for('main.agreements_import_sample') }}" class="inline">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="button secondary" type="submit">一键载入内置样例</button>
+    </form>
+  </div>
+</div>
 {% endif %}
 
-<section class="card">
-  <h2>样例与说明</h2>
-  <ul>
-    <li><a href="{{ url_for('main.download_sample', name='stop_times.csv') }}">stop_times.csv</a> — 初始服务日时刻（含跨午夜 24:xx / 25:xx）</li>
-    <li><a href="{{ url_for('main.download_sample', name='connections.csv') }}">connections.csv</a> — 接驳约定</li>
-    <li><a href="{{ url_for('main.download_sample', name='stop_times_v2_a.csv') }}">stop_times_v2_a.csv</a> — 线路 A 新版</li>
-    <li><a href="{{ url_for('main.download_sample', name='stop_times_v2_b.csv') }}">stop_times_v2_b.csv</a> — 线路 E 新版（与 A 的换表互不相干）</li>
-  </ul>
-</section>
+<div class="card">
+  <h2>各站三类计数（同一份已保存数据）</h2>
+  <table>
+    <thead>
+      <tr><th>站点</th><th>可接</th><th>断接</th><th>待补</th><th>约定合计</th></tr>
+    </thead>
+    <tbody>
+    {% for stop, c in counts.items() %}
+      <tr>
+        <td><a href="{{ url_for('main.review', stop=stop) }}">{{ stop }}</a></td>
+        <td class="status-published">{{ c.ok }}</td>
+        <td class="status-rejected">{{ c.broken }}</td>
+        <td class="status-checked">{{ c.pending }}</td>
+        <td>{{ c.total }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="muted">暂无约定，请先导入。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>最近交班单</h2>
+  <table>
+    <thead>
+      <tr><th>单号</th><th>站点</th><th>接驳线路</th><th>区间（含两端）</th><th>实发条数</th><th>更新时间</th></tr>
+    </thead>
+    <tbody>
+    {% for f in recent_forms %}
+      <tr>
+        <td><a href="{{ url_for('main.form_detail', form_id=f.id) }}">{{ f.form_no }}</a></td>
+        <td>{{ f.stop }}</td>
+        <td>{{ f.conn_route }}</td>
+        <td class="mono">{{ f.range_start | clock }} – {{ f.range_end | clock }}</td>
+        <td>{{ f.row_count }}</td>
+        <td class="mono">{{ f.updated_at }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">暂无交班单。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endblock %}

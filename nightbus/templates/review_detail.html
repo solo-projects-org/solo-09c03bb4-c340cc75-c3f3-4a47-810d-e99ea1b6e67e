@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}约定详情 · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>约定详情 #{{ r.id }}</h1>
+
+<div class="card">
+  <dl class="facts">
+    <dt>站点</dt><dd>{{ r.stop }}</dd>
+    <dt>到达线路 / 班次</dt><dd>{{ r.arr_route }} / {{ r.arr_trip }}</dd>
+    <dt>接驳线路</dt><dd>{{ r.conn_route }}</dd>
+    <dt>等待上下限（含两端）</dt><dd class="mono">{{ r.min_minutes }}–{{ r.max_minutes }} 分钟</dd>
+    <dt>实到分钟</dt><dd class="mono">
+      {% if r.arrival_min is not none %}{{ r.arrival_min }}（{{ r.arrival_min | clock }}）{% else %}缺实到{% endif %}
+    </dd>
+    <dt>接驳窗口</dt><dd class="mono">
+      {% if r.window_start is not none %}{{ r.window_start | clock }} – {{ r.window_end | clock }}{% else %}—{% endif %}
+    </dd>
+    <dt>状态</dt>
+    <dd>
+      {% if r.status == 'ok' %}<span class="pill ok">可接</span>
+      {% elif r.status == 'broken' %}<span class="pill bad">断接</span>
+      {% else %}<span class="pill status-checked">待补</span>{% endif %}
+    </dd>
+  </dl>
+  {% for reason in r.reasons %}<p class="reason">{{ reason }}</p>{% endfor %}
+  <div class="actions"><a class="button secondary" href="{{ url_for('main.review') }}">返回复盘列表</a></div>
+</div>
+
+<div class="card">
+  <h2>窗口内实发班次（{{ r.options | length }} 班）</h2>
+  <table>
+    <thead><tr><th>班次号</th><th>实发分钟</th><th>时钟</th><th>等待分钟</th><th>来源交班单</th></tr></thead>
+    <tbody>
+    {% for o in r.options %}
+      <tr>
+        <td>{{ o.conn_trip }}</td>
+        <td class="mono">{{ o.departure_min }}</td>
+        <td class="mono">{{ o.departure_min | clock }}</td>
+        <td class="mono">{{ o.departure_min - r.arrival_min }}</td>
+        <td class="mono">{{ o.form_no }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="muted">窗口内没有实发班次。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <h2>覆盖窗口的交班单</h2>
+  <table>
+    <thead><tr><th>单号</th><th>区间（含两端）</th><th>时钟</th></tr></thead>
+    <tbody>
+    {% for f in r.covering_forms %}
+      <tr>
+        <td><a href="{{ url_for('main.form_detail', form_id=f.id) }}">{{ f.form_no }}</a></td>
+        <td class="mono">{{ f.range_start }}–{{ f.range_end }}</td>
+        <td class="mono">{{ f.range_start | clock }} – {{ f.range_end | clock }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="3" class="muted">暂无与窗口相交的交班单。</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

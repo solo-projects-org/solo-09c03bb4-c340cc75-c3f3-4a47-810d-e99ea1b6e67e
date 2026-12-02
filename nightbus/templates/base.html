@@ -11,11 +11,11 @@
   <a class="brand" href="{{ url_for('main.index') }}">{{ app_name }}</a>
   <nav>
     <a href="{{ url_for('main.index') }}">总览</a>
-    <a href="{{ url_for('main.upload') }}">换表上传</a>
-    <a href="{{ url_for('main.batches') }}">批次</a>
-    <a href="{{ url_for('main.connections') }}">约定查询</a>
-    <a href="{{ url_for('main.verify') }}">数据自检</a>
-    <a href="{{ url_for('main.audit_log') }}">变更日志</a>
+    <a href="{{ url_for('main.arrivals') }}">实到登记</a>
+    <a href="{{ url_for('main.forms') }}">发车交班单</a>
+    <a href="{{ url_for('main.review') }}">接驳复盘</a>
+    <a href="{{ url_for('main.agreements_import') }}">约定导入</a>
+    <a href="{{ url_for('main.audit_log') }}">操作日志</a>
   </nav>
 </header>
 <main>
@@ -27,7 +27,7 @@
   {% block content %}{% endblock %}
 </main>
 <footer class="foot">
-  时刻以服务日零点计分钟，过午夜继续累加（24:00 = 1440）。换乘上下限含两端。
+  分钟自服务日零点起算，过午夜继续累加（24:00 = 1440）。等待窗口含两端；同一班次不能接自己。
 </footer>
 </body>
 </html>

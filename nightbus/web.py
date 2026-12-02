@@ -1,8 +1,7 @@
-"""Flask routes for the night-bus connection checker."""
+"""Flask routes for the night-bus connection review desk."""
 
 from __future__ import annotations
 
-import os
 import secrets
 import sqlite3
 from pathlib import Path
@@ -27,17 +26,25 @@ from .parsing import (
     MAX_SERVICE_MINUTE,
     DataError,
     format_time,
-    parse_connections,
-    parse_stop_times,
+    parse_agreements,
+    parse_departures,
+    parse_minute,
 )
 
 bp = Blueprint("main", __name__)
 
-SAMPLE_FILES = ("stop_times.csv", "connections.csv", "stop_times_v2_a.csv", "stop_times_v2_b.csv")
+SAMPLE_FILES = (
+    "agreements.csv",
+    "departures_b_central_1.csv",
+    "departures_b_central_2.csv",
+    "departures_c_eastgate.csv",
+    "departures_empty.csv",
+)
 
 
 # ---------------------------------------------------------------------------
 # database lifecycle
+# ---------------------------------------------------------------------------
 
 
 def get_db() -> sqlite3.Connection:
@@ -74,26 +81,10 @@ def csrf_token():
 
 
 @bp.app_template_filter("clock")
-def clock(minutes: int) -> str:
-    return format_time(int(minutes))
-
-
-@bp.app_errorhandler(413)
-def too_large(_err):
-    flash("上传文件过大（上限 16 MB），请拆分后再试。", "error")
-    return redirect(url_for("main.upload"))
-
-
-@bp.app_errorhandler(400)
-def bad_request(err):
-    message = getattr(err, "description", "请求无效。")
-    return render_template("error.html", code=400, message=message), 400
-
-
-@bp.app_errorhandler(404)
-def not_found(err):
-    message = getattr(err, "description", "页面或对象不存在。")
-    return render_template("error.html", code=404, message=message), 404
+def clock(value) -> str:
+    if value is None:
+        return "—"
+    return format_time(int(value))
 
 
 @bp.app_context_processor
@@ -101,100 +92,98 @@ def inject_constants():
     return {"MAX_SERVICE_MINUTE": MAX_SERVICE_MINUTE}
 
 
+@bp.app_errorhandler(413)
+def too_large(_err):
+    flash("上传文件过大（上限 16 MB），请拆分后再试。", "error")
+    return redirect(url_for("main.forms"))
+
+
+@bp.app_errorhandler(400)
+def bad_request(err):
+    return render_template("error.html", code=400, message=getattr(err, "description", "请求无效。")), 400
+
+
+@bp.app_errorhandler(404)
+def not_found(err):
+    return render_template("error.html", code=404, message=getattr(err, "description", "页面或对象不存在。")), 404
+
+
 @bp.get("/healthz")
 def healthz():
     conn = get_db()
     conn.execute("SELECT 1").fetchone()
-    return {"ok": True, "version": service.publish_version(conn)}
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
 # dashboard
+# ---------------------------------------------------------------------------
 
 
 @bp.get("/")
 def index():
     conn = get_db()
-    service_day = conn.execute("SELECT * FROM service_days LIMIT 1").fetchone()
-    routes = service.list_routes(conn)
-    connections = conn.execute("SELECT COUNT(*) AS n FROM connections").fetchone()["n"]
-    options = conn.execute("SELECT COUNT(*) AS n FROM connection_options").fetchone()["n"]
-    stop_times = conn.execute("SELECT COUNT(*) AS n FROM stop_times").fetchone()["n"]
-    batches = service.list_batches(conn, limit=8)
-    published = conn.execute(
-        "SELECT COUNT(*) AS n FROM batches WHERE status='published'"
-    ).fetchone()["n"]
-    version = service.publish_version(conn)
-    stalls, routes_for_filter = service.stops_and_routes(conn)
+    counts = service.stop_counts(conn)
+    totals = {
+        "agreements": conn.execute("SELECT COUNT(*) AS n FROM agreements").fetchone()["n"],
+        "arrivals": conn.execute("SELECT COUNT(*) AS n FROM actual_arrivals").fetchone()["n"],
+        "forms": conn.execute("SELECT COUNT(*) AS n FROM handover_forms").fetchone()["n"],
+        "departures": conn.execute("SELECT COUNT(*) AS n FROM departure_rows").fetchone()["n"],
+    }
+    recent_forms = service.list_forms(conn)[:8]
     return render_template(
         "index.html",
-        service_day=service_day,
-        routes=routes,
-        connection_count=connections,
-        option_count=options,
-        stop_time_count=stop_times,
-        batches=batches,
-        published_count=published,
-        version=version,
-        stops=stalls,
-        all_routes=routes_for_filter,
+        counts=counts,
+        totals=totals,
+        recent_forms=recent_forms,
     )
 
 
 # ---------------------------------------------------------------------------
-# initial import
+# agreement import (first-time setup)
+# ---------------------------------------------------------------------------
 
 
-@bp.route("/import", methods=["GET", "POST"])
-def initial_import():
+@bp.route("/agreements/import", methods=["GET", "POST"])
+def agreements_import():
     conn = get_db()
-    if conn.execute("SELECT 1 FROM service_days LIMIT 1").fetchone():
-        flash("服务日数据已导入；后续换表请走“换表上传”。", "warn")
+    if conn.execute("SELECT 1 FROM agreements LIMIT 1").fetchone():
+        flash("接驳约定已导入，无需重复导入。", "warn")
         return redirect(url_for("main.index"))
-
     if request.method == "POST":
-        service_date = (request.form.get("service_date") or "").strip()
-        stop_file = request.files.get("stop_times")
-        conn_file = request.files.get("connections")
+        upload = request.files.get("agreements")
         try:
-            if not service_date:
-                raise DataError("请填写服务日。")
-            if not stop_file or not stop_file.filename:
-                raise DataError("请上传站点到发时刻 CSV。")
-            if not conn_file or not conn_file.filename:
+            if not upload or not upload.filename:
                 raise DataError("请上传接驳约定 CSV。")
-            stop_rows, names = parse_stop_times(stop_file.read(), stop_file.filename)
-            agreements = parse_connections(conn_file.read(), conn_file.filename)
-            batch_id = service.import_initial(conn, service_date, stop_rows, agreements, names)
+            rows = parse_agreements(upload.read(), upload.filename)
+            count = service.import_agreements(conn, rows)
         except (DataError, service.ServiceError) as exc:
             flash(str(exc), "error")
-            return render_template("import.html", form=request.form, max_minute=MAX_SERVICE_MINUTE), 400
-        flash(f"服务日 {service_date} 导入并发布成功（批次 #{batch_id}）。", "ok")
-        return redirect(url_for("main.batch_detail", batch_id=batch_id))
-
-    return render_template("import.html", form={}, max_minute=MAX_SERVICE_MINUTE)
-
-
-@bp.post("/import/sample")
-def import_sample():
-    conn = get_db()
-    if conn.execute("SELECT 1 FROM service_days LIMIT 1").fetchone():
-        flash("服务日数据已导入，不能重复执行首次导入。", "warn")
+            return render_template("agreements_import.html"), 400
+        flash(f"已导入 {count} 条接驳约定。", "ok")
         return redirect(url_for("main.index"))
-    path = Path(current_app.config["SAMPLES_DIR"])
+    return render_template("agreements_import.html")
+
+
+@bp.post("/agreements/import-sample")
+def agreements_import_sample():
+    conn = get_db()
+    if conn.execute("SELECT 1 FROM agreements LIMIT 1").fetchone():
+        flash("接驳约定已导入，不能重复执行。", "warn")
+        return redirect(url_for("main.index"))
+    path = Path(current_app.config["SAMPLES_DIR"]) / "agreements.csv"
     try:
-        stop_rows, names = parse_stop_times((path / "stop_times.csv").read_bytes(), "stop_times.csv")
-        agreements = parse_connections((path / "connections.csv").read_bytes(), "connections.csv")
-        batch_id = service.import_initial(conn, "2026-12-05", stop_rows, agreements, names)
+        rows = parse_agreements(path.read_bytes(), "agreements.csv")
+        count = service.import_agreements(conn, rows)
     except (OSError, DataError, service.ServiceError) as exc:
         flash(f"载入样例失败：{exc}", "error")
-        return redirect(url_for("main.initial_import"))
-    flash(f"内置样例已导入并发布（批次 #{batch_id}）。", "ok")
-    return redirect(url_for("main.batch_detail", batch_id=batch_id))
+        return redirect(url_for("main.agreements_import"))
+    flash(f"内置样例已导入：{count} 条接驳约定。", "ok")
+    return redirect(url_for("main.index"))
 
 
 @bp.get("/samples/<name>")
-def download_sample(name: str):
+def download_sample(name):
     if name not in SAMPLE_FILES:
         abort(404)
     directory = Path(current_app.config["SAMPLES_DIR"]).resolve()
@@ -204,225 +193,202 @@ def download_sample(name: str):
 
 
 # ---------------------------------------------------------------------------
-# uploads and batches
+# actual arrivals
+# ---------------------------------------------------------------------------
 
 
-@bp.route("/upload", methods=["GET", "POST"])
-def upload():
+@bp.route("/arrivals", methods=["GET", "POST"])
+def arrivals():
     conn = get_db()
-    routes = service.list_routes(conn)
-    if not routes:
-        flash("请先完成首次导入，再上传换表。", "warn")
-        return redirect(url_for("main.initial_import"))
-
-    selected: list[str] = []
-    label = ""
     if request.method == "POST":
-        selected = request.form.getlist("routes")
-        label = (request.form.get("label") or "").strip()
-        upload_files = [f for f in request.files.getlist("file") if f and f.filename]
+        stop = (request.form.get("stop") or "").strip()
+        arr_route = (request.form.get("arr_route") or "").strip()
+        arr_trip = (request.form.get("arr_trip") or "").strip()
+        minute_text = (request.form.get("arrival_min") or "").strip()
         try:
-            if not selected:
-                raise DataError("请至少选择一条换表线路。")
-            if not upload_files:
-                raise DataError("请上传所选线路的完整新版 CSV。")
-            rows = []
-            names: dict[str, str] = {}
-            seen: dict[tuple[str, str, str], str] = {}
-            for upload_file in upload_files:
-                filename = upload_file.filename or "CSV"
-                parsed, file_names = parse_stop_times(upload_file.read(), filename)
-                for row in parsed:
-                    key = (row.route_code, row.stop, row.trip)
-                    if key in seen:
-                        raise DataError(
-                            f"线路 {row.route_code} 班次 {row.trip} 在站点 {row.stop} 重复出现"
-                            f"（{seen[key]} 与 {filename}）。请只保留一份完整时刻。"
-                        )
-                    seen[key] = filename
-                rows.extend(parsed)
-                names.update(file_names)
-            batch_id = service.create_upload_batch(conn, label, selected, rows, names)
+            if not stop or not arr_route or not arr_trip:
+                raise DataError("站点、到达线路、班次均不能为空。")
+            arrival_min = parse_minute(minute_text, line=0, source="表单", field="实到分钟")
+            service.upsert_arrival(conn, stop, arr_route, arr_trip, arrival_min)
         except (DataError, service.ServiceError) as exc:
             flash(str(exc), "error")
-            return (
-                render_template(
-                    "upload.html",
-                    routes=routes,
-                    selected=selected,
-                    label=label,
-                    max_minute=MAX_SERVICE_MINUTE,
-                ),
-                400,
-            )
-        batch = service.get_batch(conn, batch_id)
-        results = service.batch_connection_results(conn, batch_id)
-        broken = [r for r in results if r["status"] != "ok"]
-        if broken:
-            flash(
-                f"批次 #{batch_id} 已核对：{len(broken)} 条断接约定，整批退回，未改动已生效数据。",
-                "error",
-            )
-        else:
-            flash(
-                f"批次 #{batch_id} 已核对：{len(results)} 条相关约定全部可接，可发布。",
-                "ok",
-            )
-        return redirect(url_for("main.batch_detail", batch_id=batch_id))
-
-    return render_template(
-        "upload.html", routes=routes, selected=selected, label=label, max_minute=MAX_SERVICE_MINUTE
-    )
-
-
-@bp.get("/batches")
-def batches():
-    conn = get_db()
-    rows = service.list_batches(conn, limit=100)
-    return render_template("batches.html", batches=rows)
-
-
-@bp.get("/batches/<int:batch_id>")
-def batch_detail(batch_id: int):
-    conn = get_db()
-    try:
-        batch = service.get_batch(conn, batch_id)
-    except service.ServiceError as exc:
-        abort(404, description=str(exc))
-    results = service.batch_connection_results(conn, batch_id)
-    summary = service.batch_row_summary(conn, batch_id)
-    broken = [r for r in results if r["status"] != "ok"]
-    stale = service.staleness(conn, batch)
-    current_version = service.publish_version(conn)
-    affected_ids = service.affected_connection_ids(
-        conn, [c for c in batch["selected_routes"].split(",") if c]
-    )
-    return render_template(
-        "batch_detail.html",
-        batch=batch,
-        results=results,
-        broken=broken,
-        summary=summary,
-        stale=stale,
-        current_version=current_version,
-        affected_ids=affected_ids,
-    )
-
-
-@bp.post("/batches/<int:batch_id>/recheck")
-def batch_recheck(batch_id: int):
-    conn = get_db()
-    try:
-        results = service.recheck_batch(conn, batch_id)
-    except service.ServiceError as exc:
-        flash(str(exc), "error")
-        return redirect(url_for("main.batch_detail", batch_id=batch_id))
-    broken = [r for r in results if r["status"] != "ok"]
-    if broken:
-        flash(f"重新核对：仍有 {len(broken)} 条断接，整批保持退回。", "error")
-    else:
-        flash(f"重新核对通过：{len(results)} 条相关约定均可接。", "ok")
-    return redirect(url_for("main.batch_detail", batch_id=batch_id))
-
-
-@bp.post("/batches/<int:batch_id>/publish")
-def batch_publish(batch_id: int):
-    conn = get_db()
-    try:
-        ok, results, message = service.publish_batch(conn, batch_id)
-    except service.ServiceError as exc:
-        flash(str(exc), "error")
-        return redirect(url_for("main.batch_detail", batch_id=batch_id))
-    except sqlite3.OperationalError as exc:
-        flash(f"数据库正忙，请稍后重试：{exc}", "error")
-        return redirect(url_for("main.batch_detail", batch_id=batch_id))
-    if ok:
-        flash(message, "ok")
-    elif not results:
-        flash(message, "error")
-    else:
-        broken = [r for r in results if r["status"] != "ok"]
-        detail = "\n".join(
-            f"站点 {r['stop']}：{r['arr_route']} {r['arr_trip']} → {r['conn_route']}"
-            for r in broken
+            return redirect(url_for("main.arrivals"))
+        flash(
+            f"已保存实到：{stop} / {arr_route} / {arr_trip} = {format_time(arrival_min)}"
+            f"（第 {arrival_min} 分钟）。",
+            "ok",
         )
-        flash(message + "\n" + detail, "error")
-    return redirect(url_for("main.batch_detail", batch_id=batch_id))
+        return redirect(url_for("main.arrivals"))
 
-
-@bp.post("/batches/<int:batch_id>/discard")
-def batch_discard(batch_id: int):
-    conn = get_db()
-    try:
-        service.discard_batch(conn, batch_id)
-    except service.ServiceError as exc:
-        flash(str(exc), "error")
-        return redirect(url_for("main.batch_detail", batch_id=batch_id))
-    flash(f"批次 #{batch_id} 已删除。", "ok")
-    return redirect(url_for("main.batches"))
+    f_stop = (request.args.get("stop") or "").strip()
+    f_route = (request.args.get("arr_route") or "").strip()
+    rows = service.list_arrivals(conn, f_stop, f_route)
+    return render_template(
+        "arrivals.html",
+        rows=rows,
+        stops=service.list_stops(conn),
+        arr_routes=service.list_arr_routes(conn),
+        f_stop=f_stop,
+        f_route=f_route,
+    )
 
 
 # ---------------------------------------------------------------------------
-# agreement queries
+# handover forms
+# ---------------------------------------------------------------------------
 
 
-@bp.get("/connections")
-def connections():
+def _parse_form_fields():
+    form_no = (request.form.get("form_no") or "").strip()
+    stop = (request.form.get("stop") or "").strip()
+    conn_route = (request.form.get("conn_route") or "").strip()
+    start_text = (request.form.get("range_start") or "").strip()
+    end_text = (request.form.get("range_end") or "").strip()
+    if not stop or not conn_route:
+        raise DataError("站点和接驳线路均不能为空。")
+    range_start = parse_minute(start_text, line=0, source="表单", field="区间首分钟")
+    range_end = parse_minute(end_text, line=0, source="表单", field="区间末分钟")
+    note = (request.form.get("note") or "").strip()
+    upload = request.files.get("departures")
+    if not upload or not upload.filename:
+        raise DataError("请上传该区间的实发 CSV（零班次可上传仅含表头的文件）。")
+    departures = parse_departures(upload.read(), upload.filename)
+    return form_no, stop, conn_route, range_start, range_end, departures, note
+
+
+@bp.route("/forms", methods=["GET", "POST"])
+def forms():
     conn = get_db()
-    stops, routes = service.stops_and_routes(conn)
-    stop = (request.args.get("stop") or "").strip()
-    route = (request.args.get("route") or "").strip()
-    rows = service.list_connections(conn, stop, route)
-    counts = {
-        row["connection_id"]: row["n"]
-        for row in conn.execute(
-            "SELECT connection_id, COUNT(*) AS n FROM connection_options GROUP BY connection_id"
+    if request.method == "POST":
+        try:
+            form_no, stop, conn_route, range_start, range_end, departures, note = _parse_form_fields()
+            if not form_no:
+                raise DataError("请填写交班单单号。")
+            form_id = service.create_form(
+                conn, form_no, stop, conn_route, range_start, range_end, departures, note
+            )
+        except (DataError, service.ServiceError) as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("main.forms"))
+        flash(
+            f"交班单 {form_no} 已保存（{len(departures)} 条实发，零班次也允许）。",
+            "ok",
         )
-    }
+        return redirect(url_for("main.form_detail", form_id=form_id))
+
+    rows = service.list_forms(conn)
     return render_template(
-        "connections.html",
-        connections=rows,
-        stops=stops,
-        routes=routes,
-        selected_stop=stop,
-        selected_route=route,
-        option_counts=counts,
+        "forms.html",
+        forms=rows,
+        stops=service.list_stops(conn),
+        conn_routes=service.list_conn_routes(conn),
     )
 
 
-@bp.get("/connections/<int:connection_id>")
-def connection_detail(connection_id: int):
+@bp.get("/forms/<int:form_id>")
+def form_detail(form_id: int):
     conn = get_db()
     try:
-        agreement = service.get_connection(conn, connection_id)
+        form = service.get_form(conn, form_id)
     except service.ServiceError as exc:
         abort(404, description=str(exc))
-    options = service.published_options(conn, connection_id)
-    return render_template("connection_detail.html", agreement=agreement, options=options)
+    departures = service.form_departures(conn, form_id)
+    return render_template("form_detail.html", form=form, departures=departures)
 
 
-@bp.route("/verify", methods=["GET", "POST"])
-def verify():
+@bp.route("/forms/replace", methods=["GET", "POST"])
+def form_replace():
     conn = get_db()
-    _, routes = service.stops_and_routes(conn)
-    selected: list[str] = []
-    report = None
+    original = None
+    original_no = (request.values.get("form_no") or "").strip()
+    if original_no:
+        original = service.get_form_by_no(conn, original_no)
+        if original is None:
+            flash(f"原单号 {original_no} 不存在，无法整份替换。", "error")
+            return redirect(url_for("main.forms"))
+
     if request.method == "POST":
-        selected = request.form.getlist("routes")
         try:
-            report = service.verify_published(conn, selected)
-        except service.ServiceError as exc:
-            flash(str(exc), "error")
-            return redirect(url_for("main.verify"))
-        if report["broken"] or report["mismatches"]:
-            flash("自检未通过：发现断接或接驳班次不一致。", "error")
-        else:
-            flash(
-                f"自检通过：{report['checked']} 条约定在当前已生效数据（v{report['version']}）下均可接，"
-                f"且存储的接驳班次与时刻一致。",
-                "ok",
+            form_no, stop, conn_route, range_start, range_end, departures, note = _parse_form_fields()
+            if not form_no:
+                raise DataError("请填写要更正的原单号。")
+            form_id = service.replace_form(
+                conn, form_no, stop, conn_route, range_start, range_end, departures, note
             )
-    return render_template("verify.html", routes=routes, selected=selected, report=report)
+        except (DataError, service.ServiceError) as exc:
+            flash("更正失败，原交班单保留不变：" + str(exc), "error")
+            return redirect(url_for("main.form_replace", form_no=original_no))
+        flash(
+            f"交班单 {form_no} 已按原单号整份替换（{len(departures)} 条实发）；"
+            "改单期间保存的实到已计入后续查询。",
+            "ok",
+        )
+        return redirect(url_for("main.form_detail", form_id=form_id))
+
+    departures = service.form_departures(conn, original["id"]) if original else []
+    return render_template(
+        "form_replace.html",
+        original=original,
+        departures=departures,
+        stops=service.list_stops(conn),
+        conn_routes=service.list_conn_routes(conn),
+    )
+
+
+# ---------------------------------------------------------------------------
+# agreement review queries
+# ---------------------------------------------------------------------------
+
+
+@bp.get("/review")
+def review():
+    conn = get_db()
+    f_stop = (request.args.get("stop") or "").strip()
+    f_arr = (request.args.get("arr_route") or "").strip()
+    f_conn = (request.args.get("conn_route") or "").strip()
+    f_status = (request.args.get("status") or "").strip()
+
+    agreements = service.list_agreements(conn, f_stop, f_arr, f_conn)
+    # One snapshot for the whole request: detail rows and the stop counters
+    # shown on the same page are aggregated from the same evaluation.
+    all_results = service.evaluate_all(conn)
+    by_id = {res["id"]: res for res in all_results}
+    results = [by_id[a["id"]] for a in agreements]
+    if f_status:
+        results = [r for r in results if r["status"] == f_status]
+    counts = service.counts_from_results(all_results)
+    for stop in service.list_stops(conn):
+        counts.setdefault(
+            stop,
+            {service.STATUS_OK: 0, service.STATUS_BROKEN: 0, service.STATUS_PENDING: 0, "total": 0},
+        )
+    return render_template(
+        "review.html",
+        results=results,
+        counts=counts,
+        stops=service.list_stops(conn),
+        arr_routes=service.list_arr_routes(conn),
+        conn_routes=service.list_conn_routes(conn),
+        f_stop=f_stop,
+        f_arr=f_arr,
+        f_conn=f_conn,
+        f_status=f_status,
+    )
+
+
+@bp.get("/review/<int:agreement_id>")
+def review_detail(agreement_id: int):
+    conn = get_db()
+    try:
+        result = service.evaluate_one(conn, agreement_id)
+    except service.ServiceError as exc:
+        abort(404, description=str(exc))
+    return render_template("review_detail.html", r=result)
+
+
+# ---------------------------------------------------------------------------
+# audit log
+# ---------------------------------------------------------------------------
 
 
 @bp.get("/audit")

@@ -22,6 +22,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             str(Path(app.root_path).parent / "samples"),
         ),
         MAX_CONTENT_LENGTH=16 * 1024 * 1024,
+        CSRF_ENABLED=True,
     )
     if test_config:
         app.config.update(test_config)
@@ -31,6 +32,6 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.context_processor
     def inject_globals():
-        return {"app_name": "夜班公交接驳核对台"}
+        return {"app_name": "夜班接驳复盘台"}
 
     return app

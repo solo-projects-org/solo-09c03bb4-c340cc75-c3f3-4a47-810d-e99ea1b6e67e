@@ -110,3 +110,9 @@ legend { color: var(--muted); font-size: 13px; padding: 0 6px; }
 pre.example { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; font-size: 13px; }
 .foot { text-align: center; color: var(--muted); font-size: 12px; padding: 20px; border-top: 1px solid var(--line); }
 .wide td { max-width: 380px; }
+
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.form-grid label { margin-bottom: 4px; }
+.form-grid label.wide { grid-column: 1 / -1; }
+input[readonly] { opacity: .65; }
+.reason { color: var(--warn); font-size: 13px; margin-top: 4px; }

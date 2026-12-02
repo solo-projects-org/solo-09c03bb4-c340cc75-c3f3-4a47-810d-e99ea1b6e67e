@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block title %}发车交班单 · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>发车交班单</h1>
+
+<div class="card">
+  <h2>提交交班单</h2>
+  <p class="muted">
+    按站点和接驳线路上传，填写单号与已核齐的首末分钟（含两端），并附该区间实发 CSV
+    （表头 <span class="mono">conn_trip,departure_min</span>，含班次号与实发分钟）。
+    零班次可只传表头。同站同线区间可相邻，重叠整单退回。
+  </p>
+  <form method="post" action="{{ url_for('main.forms') }}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-grid">
+      <label>单号
+        <input type="text" name="form_no" required placeholder="如 HB-20261205-B-中央站-1">
+      </label>
+      <label>站点
+        <input type="text" name="stop" list="stop-list" required placeholder="如 中央站">
+      </label>
+      <label>接驳线路
+        <input type="text" name="conn_route" list="route-list" required placeholder="如 B">
+      </label>
+      <label>区间首分钟
+        <input type="text" name="range_start" required placeholder="如 1441 或 24:01">
+      </label>
+      <label>区间末分钟
+        <input type="text" name="range_end" required placeholder="如 1470 或 24:30">
+      </label>
+      <label>实发 CSV
+        <input type="file" name="departures" accept=".csv,text/csv" required>
+      </label>
+      <label class="wide">备注
+        <input type="text" name="note" placeholder="可选">
+      </label>
+    </div>
+    <div class="actions">
+      <button class="button" type="submit">提交交班单</button>
+      <a class="button secondary" href="{{ url_for('main.form_replace') }}">更正已有交班单（按原单号整份替换）</a>
+    </div>
+    <datalist id="stop-list">
+      {% for s in stops %}<option value="{{ s }}">{% endfor %}
+    </datalist>
+    <datalist id="route-list">
+      {% for r in conn_routes %}<option value="{{ r }}">{% endfor %}
+    </datalist>
+  </form>
+  <p class="muted" style="margin-top:10px">
+    样例文件：
+    {% for name in ['departures_b_central_1.csv', 'departures_b_central_2.csv', 'departures_c_eastgate.csv', 'departures_empty.csv'] %}
+      <a href="{{ url_for('main.download_sample', name=name) }}">{{ name }}</a>{% if not loop.last %} · {% endif %}
+    {% endfor %}
+  </p>
+</div>
+
+<div class="card">
+  <h2>已保存交班单</h2>
+  <table>
+    <thead>
+      <tr><th>单号</th><th>站点</th><th>接驳线路</th><th>区间（含两端）</th><th>实发条数</th><th>更新时间</th><th>操作</th></tr>
+    </thead>
+    <tbody>
+    {% for f in forms %}
+      <tr>
+        <td><a href="{{ url_for('main.form_detail', form_id=f.id) }}">{{ f.form_no }}</a></td>
+        <td>{{ f.stop }}</td>
+        <td>{{ f.conn_route }}</td>
+        <td class="mono">{{ f.range_start | clock }} – {{ f.range_end | clock }}</td>
+        <td>{{ f.row_count }}</td>
+        <td class="mono">{{ f.updated_at }}</td>
+        <td><a href="{{ url_for('main.form_replace', form_no=f.form_no) }}">更正</a></td>
+      </tr>
+    {% else %}
+      <tr><td colspan="7" class="muted">暂无交班单。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

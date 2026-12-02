@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}交班单 {{ form.form_no }} · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>交班单 {{ form.form_no }}</h1>
+
+<div class="card">
+  <dl class="facts">
+    <dt>站点</dt><dd>{{ form.stop }}</dd>
+    <dt>接驳线路</dt><dd>{{ form.conn_route }}</dd>
+    <dt>区间首分钟</dt><dd class="mono">{{ form.range_start }}（{{ form.range_start | clock }}）</dd>
+    <dt>区间末分钟</dt><dd class="mono">{{ form.range_end }}（{{ form.range_end | clock }}）</dd>
+    <dt>提交时间</dt><dd class="mono">{{ form.created_at }}</dd>
+    <dt>更新时间</dt><dd class="mono">{{ form.updated_at }}</dd>
+    <dt>备注</dt><dd>{{ form.note or '—' }}</dd>
+  </dl>
+  <div class="actions">
+    <a class="button secondary" href="{{ url_for('main.form_replace', form_no=form.form_no) }}">按原单号更正（整份替换）</a>
+    <a class="button secondary" href="{{ url_for('main.forms') }}">返回交班单列表</a>
+  </div>
+</div>
+
+<div class="card">
+  <h2>实发记录（{{ departures | length }} 条{% if not departures %}，零班次交班单{% endif %}）</h2>
+  <table>
+    <thead><tr><th>班次号</th><th>实发分钟</th><th>时钟</th></tr></thead>
+    <tbody>
+    {% for d in departures %}
+      <tr><td>{{ d.conn_trip }}</td><td class="mono">{{ d.departure_min }}</td><td class="mono">{{ d.departure_min | clock }}</td></tr>
+    {% else %}
+      <tr><td colspan="3" class="muted">零班次：本区间没有实发班次（允许交单）。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

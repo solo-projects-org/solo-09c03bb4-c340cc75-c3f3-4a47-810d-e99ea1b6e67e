@@ -1,4 +1,4 @@
-"""SQLite persistence for the night-bus connection checker.
+"""SQLite persistence for the night-bus connection review desk.
 
 All service-day times are stored as integer minutes since the service day's
 midnight.  Times past midnight keep counting (25:10 -> 1510).
@@ -12,138 +12,61 @@ from pathlib import Path
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 
-CREATE TABLE IF NOT EXISTS service_days (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    service_date  TEXT NOT NULL UNIQUE,
-    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
-);
-
-CREATE TABLE IF NOT EXISTS routes (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    code        TEXT NOT NULL,
-    name        TEXT NOT NULL DEFAULT '',
-    UNIQUE (code)
-);
-
--- Published stop-time rows for the current service day.
-CREATE TABLE IF NOT EXISTS stop_times (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    route_id    INTEGER NOT NULL REFERENCES routes(id),
-    stop        TEXT NOT NULL,
-    trip        TEXT NOT NULL,
-    arrival     INTEGER NOT NULL,
-    departure   INTEGER NOT NULL,
-    UNIQUE (route_id, stop, trip)
-);
-CREATE INDEX IF NOT EXISTS idx_stop_times_route_stop
-    ON stop_times(route_id, stop);
-
-CREATE TABLE IF NOT EXISTS connections (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    stop           TEXT NOT NULL,
-    arr_route      TEXT NOT NULL,
-    arr_trip       TEXT NOT NULL,
-    conn_route     TEXT NOT NULL,
-    min_minutes    INTEGER NOT NULL,
-    max_minutes    INTEGER NOT NULL,
-    UNIQUE (stop, arr_route, arr_trip, conn_route)
-);
-CREATE INDEX IF NOT EXISTS idx_connections_routes
-    ON connections(arr_route, conn_route);
-
--- Published, queryable connecting trips for every agreement.  Replaced in the
--- same transaction as the stop-time rows of a published batch.
-CREATE TABLE IF NOT EXISTS connection_options (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    connection_id  INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-    stop           TEXT NOT NULL,
-    arr_route      TEXT NOT NULL,
-    arr_trip       TEXT NOT NULL,
-    conn_route     TEXT NOT NULL,
-    conn_trip      TEXT NOT NULL,
-    arr_arrival    INTEGER NOT NULL,
-    conn_arrival   INTEGER NOT NULL,
-    conn_departure INTEGER NOT NULL,
-    wait_minutes   INTEGER NOT NULL,
-    updated_batch_id INTEGER,
-    UNIQUE (connection_id, conn_trip)
-);
-CREATE INDEX IF NOT EXISTS idx_connection_options_conn
-    ON connection_options(connection_id, conn_departure);
-
--- Each batch corresponds to one upload of full CSVs for selected routes.
-CREATE TABLE IF NOT EXISTS batches (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    label          TEXT NOT NULL,
-    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
-    checked_at     TEXT,
-    -- draft | rejected | checked | stale | published
-    status         TEXT NOT NULL DEFAULT 'draft',
-    kind           TEXT NOT NULL DEFAULT 'upload',  -- initial | upload
-    selected_routes TEXT NOT NULL DEFAULT '',  -- comma separated codes
-    -- route coverage this batch checked: selected routes plus the connecting
-    -- routes of every agreement it touched (needed to detect interactions)
-    coverage_routes TEXT NOT NULL DEFAULT '',
-    checked_version INTEGER NOT NULL DEFAULT 0,
-    publish_version INTEGER,
-    note           TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_batches_status ON batches(status);
-
--- Monotonic counter bumped by every publish.  Lets the UI show that a checked
--- batch was validated against an older published base.
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS batch_rows (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id      INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
-    route_id      INTEGER NOT NULL REFERENCES routes(id),
-    stop          TEXT NOT NULL,
-    trip          TEXT NOT NULL,
-    arrival       INTEGER NOT NULL,
-    departure     INTEGER NOT NULL,
-    UNIQUE (batch_id, route_id, stop, trip)
+-- 接驳约定（沿用既有约定；等待上下限含两端）。
+CREATE TABLE IF NOT EXISTS agreements (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    stop         TEXT NOT NULL,
+    arr_route    TEXT NOT NULL,
+    arr_trip     TEXT NOT NULL,
+    conn_route   TEXT NOT NULL,
+    min_minutes  INTEGER NOT NULL,
+    max_minutes  INTEGER NOT NULL,
+    UNIQUE (stop, arr_route, arr_trip, conn_route)
 );
-CREATE INDEX IF NOT EXISTS idx_batch_rows_batch_route
-    ON batch_rows(batch_id, route_id, stop);
+CREATE INDEX IF NOT EXISTS idx_agreements_stop ON agreements(stop);
+CREATE INDEX IF NOT EXISTS idx_agreements_routes ON agreements(arr_route, conn_route);
 
-CREATE TABLE IF NOT EXISTS batch_connections (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id       INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
-    connection_id  INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-    stop           TEXT NOT NULL,
-    arr_route      TEXT NOT NULL,
-    arr_trip       TEXT NOT NULL,
-    conn_route     TEXT NOT NULL,
-    min_minutes    INTEGER NOT NULL,
-    max_minutes    INTEGER NOT NULL,
-    status         TEXT NOT NULL DEFAULT 'ok',   -- ok | broken
-    reason         TEXT NOT NULL DEFAULT '',
-    -- the published option set this verdict was computed from, for diffing
-    previous_options TEXT NOT NULL DEFAULT ''
+-- 实到分钟登记：按 站点 + 到达线路 + 班次 唯一，可更正（整行覆盖分钟）。
+CREATE TABLE IF NOT EXISTS actual_arrivals (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    stop         TEXT NOT NULL,
+    arr_route    TEXT NOT NULL,
+    arr_trip     TEXT NOT NULL,
+    arrival_min  INTEGER NOT NULL,
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (stop, arr_route, arr_trip)
 );
-CREATE INDEX IF NOT EXISTS idx_batch_connections_batch
-    ON batch_connections(batch_id, status);
+CREATE INDEX IF NOT EXISTS idx_actual_arrivals_lookup
+    ON actual_arrivals(stop, arr_route, arr_trip);
 
-CREATE TABLE IF NOT EXISTS batch_options (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    batch_id       INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
-    connection_id  INTEGER NOT NULL REFERENCES connections(id) ON DELETE CASCADE,
-    stop           TEXT NOT NULL,
-    arr_route      TEXT NOT NULL,
-    arr_trip       TEXT NOT NULL,
-    conn_route     TEXT NOT NULL,
-    conn_trip      TEXT NOT NULL,
-    arr_arrival    INTEGER NOT NULL,
-    conn_arrival   INTEGER NOT NULL,
-    conn_departure INTEGER NOT NULL,
-    wait_minutes   INTEGER NOT NULL
+-- 发车交班单：按 站点 + 接驳线路 提交；同站同线区间只能相邻，重叠退回。
+CREATE TABLE IF NOT EXISTS handover_forms (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    form_no      TEXT NOT NULL UNIQUE,
+    stop         TEXT NOT NULL,
+    conn_route   TEXT NOT NULL,
+    range_start  INTEGER NOT NULL,
+    range_end    INTEGER NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+    note         TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_batch_options_conn
-    ON batch_options(batch_id, connection_id);
+CREATE INDEX IF NOT EXISTS idx_forms_stop_route ON handover_forms(stop, conn_route);
+
+-- 交班单附带的实发记录（含班次号和实发分钟；零班次允许交单）。
+CREATE TABLE IF NOT EXISTS departure_rows (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    form_id      INTEGER NOT NULL REFERENCES handover_forms(id) ON DELETE CASCADE,
+    conn_trip    TEXT NOT NULL,
+    departure_min INTEGER NOT NULL,
+    UNIQUE (form_id, conn_trip)
+);
+CREATE INDEX IF NOT EXISTS idx_departure_form ON departure_rows(form_id, departure_min);
 
 CREATE TABLE IF NOT EXISTS audit_log (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

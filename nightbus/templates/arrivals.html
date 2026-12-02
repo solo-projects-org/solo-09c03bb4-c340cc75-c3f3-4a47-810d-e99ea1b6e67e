@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}实到登记 · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>实到分钟登记 / 更正</h1>
+
+<div class="card">
+  <h2>登记或更正实到</h2>
+  <p class="muted">
+    按站点、到达线路、班次登记实到分钟；同一键再次提交即更正（整行覆盖）。
+    分钟可填整数（如 1450）或 HH:MM（如 24:10），过午夜继续累加，上限 47:59。
+  </p>
+  <form method="post" action="{{ url_for('main.arrivals') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-grid">
+      <label>站点
+        <input type="text" name="stop" list="stop-list" required placeholder="如 中央站">
+      </label>
+      <label>到达线路
+        <input type="text" name="arr_route" list="arr-list" required placeholder="如 A">
+      </label>
+      <label>班次
+        <input type="text" name="arr_trip" required placeholder="如 A1">
+      </label>
+      <label>实到分钟
+        <input type="text" name="arrival_min" required placeholder="如 1438 或 23:58">
+      </label>
+    </div>
+    <div class="actions">
+      <button class="button" type="submit">保存实到</button>
+    </div>
+    <datalist id="stop-list">
+      {% for s in stops %}<option value="{{ s }}">{% endfor %}
+    </datalist>
+    <datalist id="arr-list">
+      {% for r in arr_routes %}<option value="{{ r }}">{% endfor %}
+    </datalist>
+  </form>
+</div>
+
+<div class="card">
+  <h2>已保存实到</h2>
+  <form method="get" class="filters">
+    <label>站点
+      <select name="stop">
+        <option value="">全部</option>
+        {% for s in stops %}<option value="{{ s }}" {% if s == f_stop %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>到达线路
+      <select name="arr_route">
+        <option value="">全部</option>
+        {% for r in arr_routes %}<option value="{{ r }}" {% if r == f_route %}selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+    </label>
+    <button class="button secondary" type="submit">筛选</button>
+  </form>
+  <table>
+    <thead>
+      <tr><th>站点</th><th>到达线路</th><th>班次</th><th>实到分钟</th><th>时钟</th><th>更新时间</th></tr>
+    </thead>
+    <tbody>
+    {% for row in rows %}
+      <tr>
+        <td>{{ row.stop }}</td>
+        <td>{{ row.arr_route }}</td>
+        <td>{{ row.arr_trip }}</td>
+        <td class="mono">{{ row.arrival_min }}</td>
+        <td class="mono">{{ row.arrival_min | clock }}</td>
+        <td class="mono">{{ row.updated_at }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">暂无实到记录。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

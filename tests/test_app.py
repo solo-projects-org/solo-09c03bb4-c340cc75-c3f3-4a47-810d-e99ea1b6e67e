@@ -1,13 +1,15 @@
-import os
+import io
 
 import pytest
 
-from nightbus import create_app
-from nightbus import service
+from nightbus import create_app, service
 from nightbus.db import connect
-from nightbus.parsing import parse_connections, parse_stop_times
 
-SAMPLES = os.path.join(os.path.dirname(os.path.dirname(__file__)), "samples")
+SAMPLES_AGREEMENTS = """stop,arr_route,arr_trip,conn_route,min_minutes,max_minutes
+中央站,A,A1,B,3,15
+中央站,A,A3,B,0,10
+东门,B,B1,C,5,12
+""".encode()
 
 
 @pytest.fixture()
@@ -17,7 +19,6 @@ def app(tmp_path):
             "TESTING": True,
             "CSRF_ENABLED": False,
             "DATABASE": str(tmp_path / "test.sqlite3"),
-            "SAMPLES_DIR": SAMPLES,
         }
     )
     yield application
@@ -35,546 +36,283 @@ def conn(app):
     connection.close()
 
 
-def read_sample(name: str) -> tuple[list, dict]:
-    with open(os.path.join(SAMPLES, name), "rb") as handle:
-        return parse_stop_times(handle.read(), name)
+def csv_file(name, content: bytes):
+    return io.BytesIO(content), name
 
 
-def sample_connections(name: str = "connections.csv"):
-    with open(os.path.join(SAMPLES, name), "rb") as handle:
-        return parse_connections(handle.read(), name)
+def seed_agreements(client):
+    data = {"agreements": csv_file("agreements.csv", SAMPLES_AGREEMENTS)}
+    resp = client.post("/agreements/import", data=data, content_type="multipart/form-data")
+    assert resp.status_code == 302
 
 
-@pytest.fixture()
-def imported(app, client):
-    response = client.post("/import/sample")
-    assert response.status_code == 302
-    return app
+def post_form(client, path, fields):
+    return client.post(path, data=fields)
 
 
-def upload(client, path: str, routes: list[str], label: str = "test"):
-    full = path if os.path.isabs(path) else os.path.join(SAMPLES, path)
-    with open(full, "rb") as handle:
-        return client.post(
-            "/upload",
-            data={
-                "routes": routes,
-                "label": label,
-                "file": (handle, os.path.basename(full)),
-            },
-            content_type="multipart/form-data",
-        )
+# ---------------------------------------------------------------------------
+# basic pages and import
+# ---------------------------------------------------------------------------
 
 
-def publish(client, batch_id: int):
-    return client.post(f"/batches/{batch_id}/publish", follow_redirects=True)
+def test_health_and_empty_dashboard(client):
+    assert client.get("/healthz").status_code == 200
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert "三类计数".encode() in resp.data
 
 
-def options(conn, connection_id: int):
-    return [
-        (row["conn_trip"], row["conn_departure"], row["wait_minutes"])
-        for row in conn.execute(
-            "SELECT conn_trip, conn_departure, wait_minutes FROM connection_options "
-            "WHERE connection_id=? ORDER BY conn_departure",
-            (connection_id,),
-        )
-    ]
+def test_import_agreements_then_lists_stops(client, conn):
+    seed_agreements(client)
+    resp = client.get("/review")
+    assert resp.status_code == 200
+    stops = service.list_stops(conn)
+    assert stops == ["东门", "中央站"]
+    # nothing recorded yet: every agreement pending
+    counts = service.stop_counts(conn)
+    assert counts["中央站"]["pending"] == 2
 
 
-def test_initial_import_publishes(imported, conn):
-    day = conn.execute("SELECT service_date FROM service_days").fetchone()
-    assert day["service_date"] == "2026-12-05"
-    assert conn.execute("SELECT COUNT(*) AS n FROM stop_times").fetchone()["n"] == 36
-    assert conn.execute("SELECT COUNT(*) AS n FROM connections").fetchone()["n"] == 8
-    assert service.publish_version(conn) == 1
-    # inclusive upper bound: A3 (arr 1520) -> B3 departs 1530, window 0..10
-    assert options(conn, 3) == [("B3", 1530, 10)]
-    # cross-midnight: D1 arr 1480 (24:40) connects to C2 departing 1513 (25:13)
-    assert options(conn, 6) == [("C2", 1513, 33)]
+def test_bad_agreement_file_flashes_error(client):
+    data = {"agreements": csv_file("bad.csv", b"stop,arr_route\nx,y\n")}
+    resp = client.post("/agreements/import", data=data, content_type="multipart/form-data")
+    assert resp.status_code == 400
+    assert "缺少必需列".encode() in resp.data
 
 
-def test_inclusive_bounds(app, conn):
-    from nightbus.parsing import ConnectionRow, StopRow
+# ---------------------------------------------------------------------------
+# arrivals
+# ---------------------------------------------------------------------------
 
-    rows = [
-        # arrival 1000, window 5..5 -> exactly one departure at 1005 qualifies
-        StopRow("A", "", "S", "T1", 1000, 1000),
-        StopRow("B", "", "S", "U1", 1004, 1004),
-        StopRow("B", "", "S", "U2", 1005, 1005),
-        StopRow("B", "", "S", "U3", 1006, 1006),
-    ]
-    service.import_initial(
-        conn, "2026-01-01", rows, [ConnectionRow("S", "A", "T1", "B", 5, 5)], {}
+
+def test_arrival_registration_and_correction(client, conn):
+    seed_agreements(client)
+    resp = post_form(
+        client,
+        "/arrivals",
+        {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "23:58"},
     )
-    connection_id = conn.execute("SELECT id FROM connections").fetchone()["id"]
-    assert options(conn, connection_id) == [("U2", 1005, 5)]
+    assert resp.status_code == 302
+    row = conn.execute("SELECT * FROM actual_arrivals").fetchone()
+    assert row["arrival_min"] == 1438
 
-
-def test_broken_upload_rejected_without_changes(imported, conn, client):
-    before = conn.execute("SELECT COUNT(*) AS n FROM stop_times").fetchone()["n"]
-    response = upload(client, "stop_times_v2_broken.csv", ["B"], "B broken")
-    assert response.status_code == 302
-    batch = conn.execute("SELECT * FROM batches ORDER BY id DESC").fetchone()
-    assert batch["status"] == "rejected"
-    broken = conn.execute(
-        "SELECT stop, arr_route, arr_trip, reason FROM batch_connections "
-        "WHERE batch_id=? AND status='broken'",
-        (batch["id"],),
-    ).fetchall()
-    assert len(broken) == 1
-    assert broken[0]["arr_trip"] == "A2"
-    # nothing was applied
-    assert conn.execute("SELECT COUNT(*) AS n FROM stop_times").fetchone()["n"] == before
-    assert service.publish_version(conn) == 1
-    # publishing a rejected batch must not apply anything either
-    publish(client, batch["id"])
-    assert service.publish_version(conn) == 1
-
-
-def test_missing_arrival_trip_is_broken(imported, conn, client):
-    rows = read_sample("stop_times_v2_a.csv")[0]
-    rows = [row for row in rows if row.trip != "A2"]
-    with open("/tmp/missing_a.csv", "w") as handle:
-        handle.write("route_code,route_name,stop,trip,arrival,departure\n")
-        for row in rows:
-            handle.write(
-                f"{row.route_code},{row.route_name},{row.stop},{row.trip},"
-                f"{row.arrival // 60:02d}:{row.arrival % 60:02d},{row.departure // 60:02d}:{row.departure % 60:02d}\n"
-            )
-    upload(client, "/tmp/missing_a.csv", ["A"], "missing A2")
-    batch = conn.execute("SELECT * FROM batches ORDER BY id DESC").fetchone()
-    assert batch["status"] == "rejected"
-    reasons = [row["reason"] for row in conn.execute(
-        "SELECT reason FROM batch_connections WHERE batch_id=? AND status='broken'", (batch["id"],)
-    )]
-    assert any("到达班次缺失" in reason for reason in reasons)
-
-
-def test_parallel_batches_independent_routes(imported, conn, client):
-    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
-    upload(client, "stop_times_v2_b.csv", ["E"], "E v2")
-    batch_a = conn.execute("SELECT * FROM batches WHERE label='A v2'").fetchone()
-    batch_e = conn.execute("SELECT * FROM batches WHERE label='E v2'").fetchone()
-    assert batch_a["status"] == "checked"
-    assert batch_e["status"] == "checked"
-    # E's verdicts do not overlap A's coverage -> no staleness warning after A lands
-    publish(client, batch_a["id"])
-    batch_e = conn.execute("SELECT * FROM batches WHERE id=?", (batch_e["id"],)).fetchone()
-    assert batch_e["status"] == "checked"
-    assert service.staleness(conn, batch_e)["level"] == "info"
-    assert client.post(f"/batches/{batch_e['id']}/publish", follow_redirects=True).status_code == 200
-    assert service.publish_version(conn) == 3
-    # E's new time is live and the E->F agreement reflects it
-    e1 = conn.execute(
-        "SELECT s.arrival, s.departure FROM stop_times s JOIN routes r ON r.id=s.route_id "
-        "WHERE r.code='E' AND s.trip='E1' AND s.stop='北桥'"
-    ).fetchone()
-    assert (e1["arrival"], e1["departure"]) == (1473, 1474)  # 24:33 / 24:34
-    assert options(conn, 8) == [("F1", 1481, 8)]
-
-
-def test_publish_rechecks_against_earlier_change(imported, conn, client):
-    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
-    upload(client, "stop_times_v2_b_interact.csv", ["B"], "B v2")
-    batch_a = conn.execute("SELECT * FROM batches WHERE label='A v2'").fetchone()
-    batch_b = conn.execute("SELECT * FROM batches WHERE label='B v2'").fetchone()
-    publish(client, batch_a["id"])
-    # B was checked on A's old times but is still compatible; it is flagged stale
-    stale = service.staleness(conn, conn.execute("SELECT * FROM batches WHERE id=?", (batch_b["id"],)).fetchone())
-    assert stale["level"] == "warn"
-    publish(client, batch_b["id"])
-    batch_b = conn.execute("SELECT id, status, checked_version FROM batches WHERE id=?", (batch_b["id"],)).fetchone()
-    assert batch_b["status"] == "published"
-    assert batch_b["checked_version"] == 3
-
-
-def test_full_publish_always_adapts(imported, conn, client):
-    """B is checked and passes, then an earlier A change lands that breaks it.
-
-    The publish step must re-evaluate against the now-effective A timetable and
-    refuse, leaving the old B timetable (and its options) untouched.
-    """
-    # B2 leaves 中央站 at 24:46 (1486): valid for old A2 arrival 24:40 (window
-    # 24:45-25:00) but outside new A2 arrival 24:45 (window 24:50-25:05).
-    upload(client, "stop_times_v2_b_late.csv", ["B"], "B v2 late")
-    batch_b = conn.execute("SELECT * FROM batches WHERE label='B v2 late'").fetchone()
-    assert batch_b["status"] == "checked"
-    # agreement #2: A2 arrival 24:40 -> B1 at 24:40 is self? no: B2 24:55 wait 15
-    assert options(conn, 2) == [("B2", 1495, 15)]
-
-    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
-    batch_a = conn.execute("SELECT * FROM batches WHERE label='A v2'").fetchone()
-    assert batch_a["status"] == "checked"
-    # A v2's A2 arrival 24:45 still has B2 at 24:55 (wait 10) available
-    publish(client, batch_a["id"])
-    assert service.publish_version(conn) == 2
-    # A2 now arrives 24:45 -> wait 10
-    assert options(conn, 2) == [("B2", 1495, 10)]
-
-    stale = service.staleness(conn, conn.execute("SELECT * FROM batches WHERE id=?", (batch_b["id"],)).fetchone())
-    assert stale and stale["level"] == "warn"
-
-    publish(client, batch_b["id"])
-    batch_b = conn.execute("SELECT status, note FROM batches WHERE id=?", (batch_b["id"],)).fetchone()
-    assert batch_b["status"] == "rejected"
-    assert "生效前复核失败" in batch_b["note"]
-    # Nothing from B was applied: old B2 24:55 still published and effective.
-    assert service.publish_version(conn) == 2
-    b2 = conn.execute(
-        "SELECT s.arrival, s.departure FROM stop_times s JOIN routes r ON r.id=s.route_id "
-        "WHERE r.code='B' AND s.trip='B2' AND s.stop='中央站'"
-    ).fetchone()
-    assert (b2["arrival"], b2["departure"]) == (1494, 1495)
-    assert options(conn, 2) == [("B2", 1495, 10)]
-
-
-def test_verify_endpoint_matches_stored_options(imported, client, conn):
-    response = client.post("/verify", follow_redirects=True)
-    assert response.status_code == 200
-    assert "自检通过" in response.data.decode()
-
-
-def test_publish_while_another_route_batch_is_pending(imported, conn, client):
-    """A checked-but-unpublished batch must not block an unrelated batch."""
-    upload(client, "stop_times_v2_a.csv", ["A"], "A pending")
-    upload(client, "stop_times_v2_b.csv", ["E"], "E pending")
-    batch_a = conn.execute("SELECT * FROM batches WHERE label='A pending'").fetchone()
-    batch_e = conn.execute("SELECT * FROM batches WHERE label='E pending'").fetchone()
-    assert batch_a["status"] == "checked" and batch_e["status"] == "checked"
-
-    # E publishes first although A was checked first and is still pending.
-    publish(client, batch_e["id"])
-    assert service.publish_version(conn) == 2
-    a = conn.execute("SELECT status FROM batches WHERE id=?", (batch_a["id"],)).fetchone()
-    assert a["status"] == "checked"
-    e_stop = conn.execute(
-        "SELECT s.arrival FROM stop_times s JOIN routes r ON r.id=s.route_id "
-        "WHERE r.code='E' AND s.trip='E1' AND s.stop='北桥'"
-    ).fetchone()
-    assert e_stop["arrival"] == 1473
-    publish(client, batch_a["id"])
-    assert service.publish_version(conn) == 3
-    a_stop = conn.execute(
-        "SELECT s.arrival FROM stop_times s JOIN routes r ON r.id=s.route_id "
-        "WHERE r.code='A' AND s.trip='A1' AND s.stop='中央站'"
-    ).fetchone()
-    assert a_stop["arrival"] == 1435
-
-
-def test_concurrent_publish_of_independent_routes(app, imported):
-    """Two publishes race on separate SQLite connections; both must land."""
-    import threading
-
-    from nightbus.db import connect
-
-    client = app.test_client()
-    upload(client, "stop_times_v2_a.csv", ["A"], "A race")
-    upload(client, "stop_times_v2_b.csv", ["E"], "E race")
-    conn = connect(app.config["DATABASE"])
-    ids = {
-        row["label"]: row["id"]
-        for row in conn.execute("SELECT id, label FROM batches WHERE label IN ('A race','E race')")
-    }
-    conn.close()
-    assert set(ids) == {"A race", "E race"}
-
-    results = {}
-    barrier = threading.Barrier(2)
-
-    def worker(label):
-        own = connect(app.config["DATABASE"])
-        try:
-            barrier.wait(timeout=5)
-            ok, _res, message = service.publish_batch(own, ids[label])
-            results[label] = (ok, message)
-        except Exception as exc:  # pragma: no cover - surfaced below
-            results[label] = (False, repr(exc))
-        finally:
-            own.close()
-
-    threads = [threading.Thread(target=worker, args=(label,)) for label in ids]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=15)
-
-    assert results["A race"][0] is True, results
-    assert results["E race"][0] is True, results
-    check = connect(app.config["DATABASE"])
-    try:
-        assert service.publish_version(check) == 3
-        applied = {
-            row["code"]: check.execute(
-                "SELECT COUNT(*) AS n FROM stop_times s JOIN routes r ON r.id=s.route_id WHERE r.code=?", (row["code"],)
-            ).fetchone()["n"]
-            for row in check.execute("SELECT code FROM routes WHERE code IN ('A','E')")
-        }
-        assert applied == {"A": 9, "E": 4}
-    finally:
-        check.close()
-
-
-def test_state_survives_app_restart(app, imported, tmp_path):
-    from nightbus import create_app
-
-    again = create_app({"TESTING": True, "CSRF_ENABLED": False, "DATABASE": app.config["DATABASE"]})
-    client = again.test_client()
-    response = client.get("/")
-    assert response.status_code == 200
-    assert "A 线".encode() in response.data
-    # second initial import must be refused
-    assert client.post("/import/sample", follow_redirects=True).status_code == 200
-
-
-def test_verify_detects_drift(imported, client, conn):
-    # simulate a stale stored option set (e.g. manual edit) and confirm self-check flags it
-    conn.execute("DELETE FROM connection_options WHERE connection_id=1")
-    response = client.post("/verify", follow_redirects=True)
-    text = response.data.decode()
-    assert "自检未通过" in text or "不一致" in text
-    # restoring the correct row makes the self-check pass again
-    conn.execute(
-        "INSERT INTO connection_options(connection_id, stop, arr_route, arr_trip, conn_route, "
-        "conn_trip, arr_arrival, conn_arrival, conn_departure, wait_minutes) "
-        "VALUES(1,'中央站','A','A1','B','B1',1438,1444,1445,7)"
+    # correct the same key: one row, new minute
+    post_form(
+        client,
+        "/arrivals",
+        {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "1440"},
     )
-    response = client.post("/verify", follow_redirects=True)
-    assert "自检通过" in response.data.decode()
+    rows = conn.execute("SELECT * FROM actual_arrivals").fetchall()
+    assert len(rows) == 1 and rows[0]["arrival_min"] == 1440
 
 
-def test_csrf_required_when_enabled(app):
-    app.config["CSRF_ENABLED"] = True
-    response = app.test_client().post("/import/sample")
-    assert response.status_code == 400
+def test_arrival_bad_minute_rejected(client):
+    seed_agreements(client)
+    resp = post_form(
+        client,
+        "/arrivals",
+        {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "nope"},
+    )
+    assert resp.status_code == 302
+    with client.session_transaction() as sess:
+        flashes = sess.get("_flashes", [])
+    assert any("格式无效" in msg for _cat, msg in flashes)
 
 
-def test_two_way_same_stop_agreements_not_merged(imported, conn):
-    """D1->C at 南苑 (25:20 window) and C1->D at 南苑 are separate agreements."""
-    rows = conn.execute(
-        "SELECT arr_route, arr_trip, conn_route FROM connections WHERE stop='南苑' ORDER BY id"
-    ).fetchall()
-    assert [(r["arr_route"], r["arr_trip"], r["conn_route"]) for r in rows] == [
-        ("C", "C1", "D"),
-        ("D", "D1", "C"),
-    ]
+# ---------------------------------------------------------------------------
+# handover forms via HTTP
+# ---------------------------------------------------------------------------
 
 
-def test_selected_route_must_be_fully_present(imported, client, conn):
-    # upload only route E's rows while selecting E and F
-    response = upload(client, "stop_times_v2_b.csv", ["E", "F"], "partial")
-    assert response.status_code == 400
-    text = response.data.decode()
-    assert "缺少所选线路 F" in text
-    assert conn.execute("SELECT COUNT(*) AS n FROM batches WHERE label='partial'").fetchone()["n"] == 0
-
-
-def test_upload_with_unselected_route_rejected(imported, client, conn):
-    response = upload(client, "stop_times_v2_b.csv", ["E"], "extra")  # file only has E: fine
-    assert response.status_code == 302
-    # a combined file containing A while only E selected must be refused
-    import tempfile
-
-    with open("samples/stop_times.csv", "rb") as handle:
-        combined = handle.read()
-    path = os.path.join(tempfile.mkdtemp(), "combined.csv")
-    with open(path, "wb") as handle:
-        handle.write(combined)
-    response = upload(client, path, ["E"], "extra routes")
-    assert response.status_code == 400
-    assert "未选中的线路" in response.data.decode()
-
-
-def test_discard_unpublished_batch(imported, client, conn):
-    upload(client, "stop_times_v2_a.csv", ["A"], "to discard")
-    batch = conn.execute("SELECT id FROM batches WHERE label='to discard'").fetchone()
-    response = client.post(f"/batches/{batch['id']}/discard", follow_redirects=True)
-    assert response.status_code == 200
-    assert conn.execute("SELECT COUNT(*) AS n FROM batches WHERE id=?", (batch["id"],)).fetchone()["n"] == 0
-    assert conn.execute("SELECT COUNT(*) AS n FROM batch_rows").fetchone()["n"] == 0
-
-
-def test_discard_published_batch_refused(imported, client, conn):
-    response = client.post("/batches/1/discard", follow_redirects=True)
-    assert response.status_code == 200
-    assert conn.execute("SELECT COUNT(*) AS n FROM batches WHERE id=1").fetchone()["n"] == 1
-
-
-def test_inclusive_lower_and_upper_bounds():
-    """Window [min,max] is inclusive at both ends."""
-    from nightbus import service as svc
-    from nightbus.db import connect, init_db
-    from nightbus.parsing import ConnectionRow, StopRow
-    import tempfile
-
-    path = tempfile.mktemp(suffix=".sqlite3")
-    init_db(path)
-    conn = connect(path)
-    try:
-        rows = [
-            StopRow("A", "", "S", "T1", 600, 600),
-            StopRow("B", "", "S", "early", 604, 604),   # 1 min before lower bound
-            StopRow("B", "", "S", "low", 605, 605),     # exactly min
-            StopRow("B", "", "S", "high", 615, 615),    # exactly max
-            StopRow("B", "", "S", "late", 616, 616),    # 1 min after upper bound
-        ]
-        svc.import_initial(conn, "2026-02-01", rows, [ConnectionRow("S", "A", "T1", "B", 5, 15)], {})
-        cid = conn.execute("SELECT id FROM connections").fetchone()["id"]
-        assert options(conn, cid) == [("low", 605, 5), ("high", 615, 15)]
-    finally:
-        conn.close()
-
-
-def test_cross_midnight_bounds_span_into_next_day():
-    from nightbus import service as svc
-    from nightbus.db import connect, init_db
-    from nightbus.parsing import ConnectionRow, StopRow
-    import tempfile
-
-    path = tempfile.mktemp(suffix=".sqlite3")
-    init_db(path)
-    conn = connect(path)
-    try:
-        rows = [
-            StopRow("A", "", "S", "T1", 23 * 60 + 55, 23 * 60 + 56),  # 23:55
-            StopRow("B", "", "S", "night", 24 * 60 + 2, 24 * 60 + 3),  # 24:02 next day
-            StopRow("B", "", "S", "dawn", 25 * 60 + 30, 25 * 60 + 31),  # 25:30
-        ]
-        svc.import_initial(
-            conn, "2026-03-01", rows, [ConnectionRow("S", "A", "T1", "B", 5, 20)], {}
-        )
-        cid = conn.execute("SELECT id FROM connections").fetchone()["id"]
-        # 23:55 -> departure 24:03 is 8 minutes, inside the [5, 20] window spanning midnight
-        assert options(conn, cid) == [("night", 1443, 8)]
-        # 25:30 (95 minutes later) is outside the window and must not be offered
-        assert all(trip != "dawn" for trip, _dep, _wait in options(conn, cid))
-        # widening the window to include 25:30 picks it up
-        conn.execute("UPDATE connections SET max_minutes=100 WHERE id=?", (cid,))
-        results = svc._evaluate(conn, [cid], svc._load_published_schedule(conn))
-        assert [o["conn_trip"] for o in results[0]["options"]] == ["night", "dawn"]
-    finally:
-        conn.close()
-
-
-def test_initial_import_rejects_unknown_route_in_agreement():
-    from nightbus import service as svc
-    from nightbus.db import connect, init_db
-    from nightbus.parsing import ConnectionRow, StopRow
-    import tempfile
-
-    path = tempfile.mktemp(suffix=".sqlite3")
-    init_db(path)
-    conn = connect(path)
-    try:
-        with pytest.raises(svc.ServiceError) as info:
-            svc.import_initial(
-                conn,
-                "2026-04-01",
-                [StopRow("A", "", "S", "T1", 1000, 1000)],
-                [ConnectionRow("S", "A", "T1", "Z", 1, 5)],
-                {},
-            )
-        assert "Z" in str(info.value)
-        assert conn.execute("SELECT COUNT(*) AS n FROM service_days").fetchone()["n"] == 0
-    finally:
-        conn.close()
-
-
-def test_upload_of_route_without_agreements_is_allowed(imported, client, conn):
-    """Selecting a route no agreement touches is a no-op but must not crash."""
-    import csv as _csv
-    import io
-
-    path = "/tmp/newroute.csv"
-    with open(path, "w", newline="") as handle:
-        writer = _csv.writer(handle)
-        writer.writerow(["route_code", "route_name", "stop", "trip", "arrival", "departure"])
-        writer.writerow(["G", "G 线", "北桥", "G1", "24:10", "24:11"])
-    # G does not exist in the initial import -> refused with a clear message
-    response = upload(client, path, ["G"], "new route")
-    assert response.status_code == 400
-    assert "不在已导入" in response.data.decode()
-
-
-def test_csv_row_cap(app):
-    import os as _os
-    import tempfile
-
-    from nightbus.parsing import DataError, parse_stop_times
-
-    header = "route_code,stop,trip,arrival,departure\n"
-    body = "".join(f"A,S,{i},24:00,24:00\n" for i in range(5))
-    assert len(parse_stop_times((header + body).encode(), "x.csv")[0]) == 5
-
-
-def test_upload_too_large_is_rejected(app, imported):
-    app.config["MAX_CONTENT_LENGTH"] = 100
-    with open("samples/stop_times.csv", "rb") as handle:
-        response = app.test_client().post(
-            "/upload",
-            data={"routes": "A", "file": (handle, "stop_times.csv")},
-            content_type="multipart/form-data",
-        )
-    assert response.status_code == 302
-    assert response.headers["Location"].endswith("/upload")
-    follow = app.test_client().get("/")
-    assert follow.status_code == 200
-
-
-def test_superseded_upload_refused_on_publish(imported, client, conn):
-    """Two uploads of A: the older one cannot be published after the newer lands."""
-    upload(client, "stop_times_v2_a.csv", ["A"], "A first")
-    upload(client, "stop_times_v2_a.csv", ["A"], "A second")
-    first = conn.execute("SELECT id FROM batches WHERE label='A first'").fetchone()
-    second = conn.execute("SELECT id FROM batches WHERE label='A second'").fetchone()
-    publish(client, second["id"])
-    response = publish(client, first["id"])
-    text = response.data.decode()
-    assert "已被更新的批次" in text
-    first = conn.execute("SELECT status, note FROM batches WHERE id=?", (first["id"],)).fetchone()
-    assert first["status"] == "rejected"
-    assert "重新上传" in first["note"]
-
-
-def test_same_route_two_pending_uploads_both_publish(imported, client, conn):
-    """Publishing same-route uploads in order still works (older then newer)."""
-    upload(client, "stop_times_v2_a.csv", ["A"], "A old")
-    upload(client, "stop_times_v2_a.csv", ["A"], "A new")
-    old = conn.execute("SELECT id FROM batches WHERE label='A old'").fetchone()
-    new = conn.execute("SELECT id FROM batches WHERE label='A new'").fetchone()
-    publish(client, old["id"])
-    assert service.publish_version(conn) == 2
-    publish(client, new["id"])
-    assert service.publish_version(conn) == 3
-
-
-def test_option_diff_marks_changed_departure(imported, client, conn):
-    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
-    batch = conn.execute("SELECT id FROM batches WHERE label='A v2'").fetchone()
-    results = {r["connection_id"]: r for r in service.batch_connection_results(conn, batch["id"])}
-    # A1 arrives 3 min earlier -> its B1 option keeps trip but departure is B1's own (24:05)
-    # and wait changes 7 -> 10; the diff must show one removed and one added entry.
-    res = results[1]
-    assert res["removed"] and res["added"]
-    assert res["removed"][0]["wait"] == 7
-    assert res["added"][0]["wait"] == 10
-    page = client.get(f"/batches/{batch['id']}").data.decode()
-    assert "较当前已生效" in page
-    assert "求" not in page
-
-
-def test_published_batch_keeps_check_time_diff(imported, client, conn):
-    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
-    batch = conn.execute("SELECT id FROM batches WHERE label='A v2'").fetchone()
-    before = {
-        r["connection_id"]: (r["removed"], r["added"])
-        for r in service.batch_connection_results(conn, batch["id"])
+def submit_form(client, form_no, stop, route, start, end, csv_bytes, path="/forms"):
+    data = {
+        "form_no": form_no,
+        "stop": stop,
+        "conn_route": route,
+        "range_start": str(start),
+        "range_end": str(end),
+        "departures": csv_file("departures.csv", csv_bytes),
     }
-    assert before[1][0] and before[1][1]
-    publish(client, batch["id"])
-    after = {
-        r["connection_id"]: (r["removed"], r["added"])
-        for r in service.batch_connection_results(conn, batch["id"])
+    return client.post(path, data=data, content_type="multipart/form-data")
+
+
+def test_form_submit_zero_trip_allowed(client, conn):
+    seed_agreements(client)
+    resp = submit_form(client, "F1", "中央站", "B", 1441, 1453, b"conn_trip,departure_min\n")
+    assert resp.status_code == 302
+    form = service.get_form_by_no(conn, "F1")
+    assert form is not None
+    assert service.form_departures(conn, form["id"]) == []
+
+
+def test_form_overlap_rejected_via_http(client, conn):
+    seed_agreements(client)
+    submit_form(client, "F1", "中央站", "B", 1441, 1450, b"conn_trip,departure_min\n")
+    resp = submit_form(client, "F2", "中央站", "B", 1450, 1460, b"conn_trip,departure_min\n")
+    assert resp.status_code == 302
+    with client.session_transaction() as sess:
+        flashes = sess.get("_flashes", [])
+    assert any("重叠" in msg for _cat, msg in flashes)
+    assert len(service.list_forms(conn)) == 1
+
+
+def test_form_adjacent_accepted(client, conn):
+    seed_agreements(client)
+    submit_form(client, "F1", "中央站", "B", 1441, 1450, b"conn_trip,departure_min\n")
+    resp = submit_form(client, "F2", "中央站", "B", 1451, 1460, b"conn_trip,departure_min\n")
+    assert resp.status_code == 302
+    assert len(service.list_forms(conn)) == 2
+
+
+def test_form_csv_row_outside_range_rejected(client, conn):
+    seed_agreements(client)
+    resp = submit_form(
+        client, "F1", "中央站", "B", 1441, 1450,
+        b"conn_trip,departure_min\nB1,1460\n",
+    )
+    assert resp.status_code == 302
+    assert service.list_forms(conn) == []
+
+
+# ---------------------------------------------------------------------------
+# end-to-end review flow
+# ---------------------------------------------------------------------------
+
+
+def test_review_ok_broken_pending_flow(client):
+    seed_agreements(client)
+    # arrivals
+    post_form(client, "/arrivals",
+              {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "1438"})
+    post_form(client, "/arrivals",
+              {"stop": "中央站", "arr_route": "A", "arr_trip": "A3", "arrival_min": "1520"})
+    post_form(client, "/arrivals",
+              {"stop": "东门", "arr_route": "B", "arr_trip": "B1", "arrival_min": "1444"})
+
+    # forms: A1 ok; A3 covered with no bus -> broken; B1->C partial cover -> pending
+    submit_form(client, "FB1", "中央站", "B", 1441, 1453,
+                b"conn_trip,departure_min\nB1,1445\n")
+    submit_form(client, "FB2", "中央站", "B", 1520, 1530,
+                b"conn_trip,departure_min\n")
+    submit_form(client, "FC1", "东门", "C", 1449, 1452,
+                b"conn_trip,departure_min\n")
+
+    resp = client.get("/review")
+    text = resp.data.decode()
+    assert "可接（1 班）" in text
+    assert "断接" in text
+    assert "待补" in text
+
+    # detail page of the ok agreement lists the connecting trip
+    detail = client.get("/review/1").data.decode()
+    assert "B1" in detail and "1445" in detail
+
+
+def test_self_connection_excluded_via_http(client):
+    data = {
+        "agreements": csv_file(
+            "agreements.csv",
+            "stop,arr_route,arr_trip,conn_route,min_minutes,max_minutes\n"
+            "中央站,A,A1,A,0,20\n".encode(),
+        )
     }
-    assert after[1] == before[1]
-    page = client.get(f"/batches/{batch['id']}").data.decode()
-    assert "− B1 24:05" in page and "+ B1 24:05" in page
+    client.post("/agreements/import", data=data, content_type="multipart/form-data")
+    post_form(client, "/arrivals",
+              {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "1438"})
+    submit_form(
+        client, "F1", "中央站", "A", 1438, 1460,
+        b"conn_trip,departure_min\nA1,1440\nA2,1450\n",
+    )
+    text = client.get("/review/1").data.decode()
+    assert "A2" in text
+    # A1 itself must not appear as a connectable option
+    option_section = text.split("窗口内实发班次")[1]
+    assert "A1" not in option_section
+
+
+# ---------------------------------------------------------------------------
+# required scenario: arrivals recorded WHILE a form correction is in progress
+# ---------------------------------------------------------------------------
+
+
+def test_arrival_saved_during_form_correction_is_counted_after_success(client, conn):
+    seed_agreements(client)
+    # original form covers A1's window [1441,1453] only partially, so initially pending
+    post_form(client, "/arrivals",
+              {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "1438"})
+    submit_form(client, "F1", "中央站", "B", 1446, 1450,
+                b"conn_trip,departure_min\n")
+    assert service.evaluate_one(conn, 1)["status"] == service.STATUS_PENDING
+
+    # "during the correction" an arrival for another agreement is saved; queries
+    # meanwhile still use the saved arrivals + the ORIGINAL form (F1 untouched).
+    post_form(client, "/arrivals",
+              {"stop": "中央站", "arr_route": "A", "arr_trip": "A3", "arrival_min": "1520"})
+    client.get("/review")  # queries work mid-editing from saved data; no crash
+    # original form still in place while editing
+    original = service.get_form_by_no(conn, "F1")
+    assert original["range_end"] == 1450
+
+    # failed replacement (overlaps nothing here, so first demonstrate a failure):
+    bad = submit_form(
+        client, "F1", "中央站", "B", 1441, 1453,
+        b"conn_trip,departure_min\nB9,1500\n",  # outside range -> rejected
+        path="/forms/replace",
+    )
+    assert bad.status_code == 302
+    still = service.get_form_by_no(conn, "F1")
+    assert still["range_end"] == 1450  # original preserved
+    assert service.form_departures(conn, still["id"]) == []  # zero-trip original kept
+
+    # successful replacement now covers the full window with a connecting bus
+    ok = submit_form(
+        client, "F1", "中央站", "B", 1441, 1453,
+        b"conn_trip,departure_min\nB1,1445\nB2,1450\n",
+        path="/forms/replace",
+    )
+    assert ok.status_code == 302
+
+    # A1 becomes ok; A3's arrival saved mid-editing is counted (pending: no B form near 1520)
+    res1 = service.evaluate_one(conn, 1)
+    res3 = service.evaluate_one(conn, 2)
+    assert res1["status"] == service.STATUS_OK
+    assert [o["conn_trip"] for o in res1["options"]] == ["B1", "B2"]
+    assert res3["status"] == service.STATUS_PENDING  # arrival counted, departures missing
+
+    counts = service.stop_counts(conn)
+    assert counts["中央站"]["ok"] == 1 and counts["中央站"]["pending"] == 1
+
+    # audit trail records both the failed attempt outcome and the replacement
+    kinds = {r["kind"] for r in conn.execute("SELECT DISTINCT kind FROM audit_log")}
+    assert "form_replace" in kinds and "arrival_upsert" in kinds
+
+
+def test_replace_cannot_change_stop_via_http(client, conn):
+    seed_agreements(client)
+    submit_form(client, "F1", "中央站", "B", 1441, 1445, b"conn_trip,departure_min\n")
+    resp = submit_form(
+        client, "F1", "东门", "B", 1441, 1445, b"conn_trip,departure_min\n",
+        path="/forms/replace",
+    )
+    assert resp.status_code == 302
+    with client.session_transaction() as sess:
+        flashes = sess.get("_flashes", [])
+    assert any("原交班单保留不变" in msg for _cat, msg in flashes)
+    form = service.get_form_by_no(conn, "F1")
+    assert form["stop"] == "中央站"
+
+
+def test_review_filters_by_status(client):
+    seed_agreements(client)
+    post_form(client, "/arrivals",
+              {"stop": "中央站", "arr_route": "A", "arr_trip": "A1", "arrival_min": "1438"})
+    submit_form(client, "F1", "中央站", "B", 1441, 1453,
+                b"conn_trip,departure_min\nB1,1445\n")
+    # three seeded agreements: one ok, two pending (no broken yet)
+    ok_page = client.get("/review?status=ok").data.decode()
+    pending_page = client.get("/review?status=pending").data.decode()
+    broken_page = client.get("/review?status=broken").data.decode()
+    assert ok_page.count('class="pill ok"') == 1
+    assert pending_page.count('class="pill status-checked"') == 2
+    assert 'class="pill bad"' not in pending_page
+    assert "没有符合条件的约定" in broken_page

@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}约定导入 · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>接驳约定导入（首次）</h1>
+<div class="card">
+  <p class="muted">
+    CSV 表头：<span class="mono">stop,arr_route,arr_trip,conn_route,min_minutes,max_minutes</span>
+    （支持中文表头别名）。等待分钟以实到分钟起算，含两端，过午夜继续累加。
+  </p>
+  <form method="post" action="{{ url_for('main.agreements_import') }}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>接驳约定 CSV
+      <input type="file" name="agreements" accept=".csv,text/csv" required>
+    </label>
+    <div class="actions">
+      <button class="button" type="submit">导入</button>
+    </div>
+  </form>
+  <form method="post" action="{{ url_for('main.agreements_import_sample') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="button secondary" type="submit">一键载入内置样例约定</button>
+    <a class="button secondary" href="{{ url_for('main.download_sample', name='agreements.csv') }}">下载样例约定 CSV</a>
+  </form>
+</div>
+{% endblock %}

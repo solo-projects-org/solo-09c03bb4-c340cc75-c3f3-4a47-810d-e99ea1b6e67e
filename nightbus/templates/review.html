@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% block title %}接驳复盘 · {{ app_name }}{% endblock %}
+{% block content %}
+<h1>接驳约定复盘</h1>
+
+<div class="card">
+  <h2>各站三类计数（与下方明细同一份已保存数据）</h2>
+  <table>
+    <thead><tr><th>站点</th><th>可接</th><th>断接</th><th>待补</th><th>合计</th></tr></thead>
+    <tbody>
+    {% for stop, c in counts.items() %}
+      <tr>
+        <td><a href="{{ url_for('main.review', stop=stop) }}">{{ stop }}</a></td>
+        <td class="status-published">{{ c.ok }}</td>
+        <td class="status-rejected">{{ c.broken }}</td>
+        <td class="status-checked">{{ c.pending }}</td>
+        <td>{{ c.total }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="5" class="muted">暂无约定。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+
+<div class="card">
+  <form method="get" class="filters">
+    <label>站点
+      <select name="stop">
+        <option value="">全部</option>
+        {% for s in stops %}<option value="{{ s }}" {% if s == f_stop %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>到达线路
+      <select name="arr_route">
+        <option value="">全部</option>
+        {% for r in arr_routes %}<option value="{{ r }}" {% if r == f_arr %}selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>接驳线路
+      <select name="conn_route">
+        <option value="">全部</option>
+        {% for r in conn_routes %}<option value="{{ r }}" {% if r == f_conn %}selected{% endif %}>{{ r }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>状态
+      <select name="status">
+        <option value="">全部</option>
+        <option value="ok" {% if f_status == 'ok' %}selected{% endif %}>可接</option>
+        <option value="broken" {% if f_status == 'broken' %}selected{% endif %}>断接</option>
+        <option value="pending" {% if f_status == 'pending' %}selected{% endif %}>待补</option>
+      </select>
+    </label>
+    <button class="button secondary" type="submit">查询</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>约定明细（{{ results | length }} 条）</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>站点</th><th>到达线路/班次</th><th>接驳线路</th><th>等待上下限</th>
+        <th>实到</th><th>窗口（含两端）</th><th>状态</th><th>说明</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for r in results %}
+      <tr class="{% if r.status == 'broken' %}row-broken{% endif %}">
+        <td>{{ r.stop }}</td>
+        <td>{{ r.arr_route }} / {{ r.arr_trip }}</td>
+        <td>{{ r.conn_route }}</td>
+        <td class="mono">{{ r.min_minutes }}–{{ r.max_minutes }} 分</td>
+        <td class="mono">{{ r.arrival_min | clock }}</td>
+        <td class="mono">
+          {% if r.window_start is not none %}{{ r.window_start | clock }} – {{ r.window_end | clock }}{% else %}—{% endif %}
+        </td>
+        <td>
+          {% if r.status == 'ok' %}<span class="pill ok">可接（{{ r.options | length }} 班）</span>
+          {% elif r.status == 'broken' %}<span class="pill bad">断接</span>
+          {% else %}<span class="pill status-checked">待补</span>{% endif %}
+        </td>
+        <td>
+          {% if r.status == 'ok' %}
+            可接：{{ r.options | map(attribute='conn_trip') | join('、') }}
+          {% else %}
+            {{ r.reasons | join(' ') }}
+          {% endif %}
+          <div><a href="{{ url_for('main.review_detail', agreement_id=r.id) }}">详情</a></div>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="8" class="muted">没有符合条件的约定。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
